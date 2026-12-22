@@ -1,3 +1,13 @@
 ﻿{
-    "type":  "module"
+  "name": "victorious-homes-sms-ai",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.39.0",
+    "express": "^4.21.2",
+    "better-sqlite3": "^11.7.0"
+  }
 }
