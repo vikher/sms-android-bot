@@ -1,0 +1,24 @@
+{
+  "14052233595": {
+    "name": "Victorious Homes Signature LLC",
+    "phone": "+14052233595",
+    "simSlot": 1,
+    "selfNumbers": ["+14052233595", "4052233595"],
+    "rulesFile": "./rules/14052233595.md",
+    "model": "claude-haiku-5-5",
+    "maxTokens": 350,
+    "allowLegacyFallback": false,
+    "enabled":false
+  },
+  "14695550199": {
+    "name": "Mobile Epiphany Consulting",
+    "phone": "+14695550199",
+    "simSlot": 2,
+    "selfNumbers": ["+14695550199", "4695550199"],
+    "rulesFile": "./rules/14695550199.md",
+    "model": "claude-haiku-5-5",
+    "maxTokens": 350,
+    "allowLegacyFallback": false,
+    "enabled":true
+  }
+}

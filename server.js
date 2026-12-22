@@ -1,4 +1,6 @@
 import fs from "fs/promises";
+import path from "path";
+import { fileURLToPath } from "url";
 import express from "express";
 import Anthropic from "@anthropic-ai/sdk";
 
@@ -15,9 +17,20 @@ app.use(
   })
 );
 
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
-const RULES_PATH = "./business-rules.md";
+const BUSINESSES_PATH = path.resolve(
+  __dirname,
+  process.env.BUSINESSES_PATH || "./businesses.json"
+);
+const RULES_DIR = path.resolve(__dirname, process.env.RULES_DIR || "./rules");
+const LEGACY_RULES_PATH = path.resolve(
+  __dirname,
+  process.env.LEGACY_RULES_PATH || "./business-rules.md"
+);
 const COOLDOWN_MS = 3_000;
 const MAX_CACHE_ENTRIES = 5_000;
 
@@ -26,13 +39,14 @@ const anthropic = new Anthropic({
   maxRetries: 2,
 });
 
-const MY_NUMBERS = new Set(["+14052233595", "4052233595"]);
-const recentReplies = new Map(); // "channel:sender" -> last timestamp (ms)
-const inFlight = new Set(); // "channel:sender" currently waiting on Claude
-
-let cachedRules =
+const DEFAULT_RULES =
   "Reply concisely in plain text under 300 characters. No markdown or links.";
-let cachedRulesMtime = 0;
+
+let cachedBusinessesMtime = -1;
+let businessStore = { byId: new Map(), byPhone: new Map(), list: [] };
+const rulesCache = new Map(); // resolvedPath -> { content, mtimeMs }
+const recentReplies = new Map(); // "businessId:channel:sender" -> last timestamp (ms)
+const inFlight = new Set(); // "businessId:channel:sender" currently waiting on Claude
 
 function ts() {
   return new Date().toISOString();
@@ -44,6 +58,140 @@ function normalizePhone(raw = "") {
   if (digits.length === 10) return `+1${digits}`;
   if (digits.length === 11 && digits.startsWith("1")) return `+${digits}`;
   return cleaned.startsWith("+") ? cleaned : digits;
+}
+
+function normalizePhoneId(raw = "") {
+  const str = String(raw).trim().toLowerCase();
+  const digits = str.replace(/\D/g, "");
+  if (digits.length === 10) return `1${digits}`;
+  if (digits.length === 11 && digits.startsWith("1")) return digits;
+  if (digits) return digits;
+  return str.replace(/[^a-z0-9_-]/g, "");
+}
+
+function digitsToE164(digits = "") {
+  const d = String(digits).replace(/\D/g, "");
+  if (d.length === 10) return `+1${d}`;
+  if (d.length === 11 && d.startsWith("1")) return `+${d}`;
+  return d ? `+${d}` : "";
+}
+
+function buildBusinessStore(rawConfig = {}) {
+  const byId = new Map();
+  const byPhone = new Map();
+  const list = [];
+
+  for (const [rawKey, cfg] of Object.entries(rawConfig)) {
+    if (!cfg || typeof cfg !== "object") continue;
+
+    const id = normalizePhoneId(rawKey || cfg.phone);
+    if (!id) continue;
+
+    const phone = normalizePhone(cfg.phone || digitsToE164(id));
+    const selfSet = new Set(
+      [id, phone, ...(cfg.selfNumbers || [])]
+        .map(normalizePhone)
+        .filter(Boolean)
+    );
+
+    const record = {
+      id,
+      name: String(cfg.name || id).trim(),
+      phone: phone || id,
+      simSlot: cfg.simSlot ?? null,
+      selfNumbers: selfSet,
+      rulesFile: cfg.rulesFile
+        ? path.resolve(__dirname, cfg.rulesFile)
+        : path.join(RULES_DIR, `${id}.md`),
+      inlineRules: typeof cfg.rules === "string" ? cfg.rules.trim() : "",
+      model: cfg.model || "claude-haiku-5-5",
+      maxTokens: Number(cfg.maxTokens || 350),
+      allowLegacyFallback: Boolean(cfg.allowLegacyFallback),
+      enabled: cfg.enabled !== false, // Defaults to true unless explicitly false
+    };
+
+    list.push(record);
+    byId.set(id, record);
+
+    const idDigits = id.replace(/\D/g, "");
+    if (idDigits) byId.set(idDigits, record);
+
+    if (phone) {
+      byPhone.set(phone, record);
+      byPhone.set(phone.replace(/\D/g, ""), record);
+    }
+    for (const num of selfSet) {
+      byPhone.set(num, record);
+      byPhone.set(num.replace(/\D/g, ""), record);
+    }
+  }
+
+  return { byId, byPhone, list };
+}
+
+async function getBusinessStore() {
+  try {
+    const stat = await fs.stat(BUSINESSES_PATH);
+    if (stat.mtimeMs !== cachedBusinessesMtime) {
+      const parsed = JSON.parse(await fs.readFile(BUSINESSES_PATH, "utf8"));
+      businessStore = buildBusinessStore(parsed);
+      cachedBusinessesMtime = stat.mtimeMs;
+      console.log(
+        `[${ts()}] [BUSINESSES] Loaded ${BUSINESSES_PATH} (${businessStore.list.length} businesses, ${businessStore.list.filter(b => b.enabled).length} enabled)`
+      );
+    }
+  } catch (err) {
+    if (businessStore.list.length === 0) {
+      console.warn(
+        `[${ts()}] [BUSINESSES] Could not load ${BUSINESSES_PATH}: ${err?.message || err}`
+      );
+    }
+  }
+  return businessStore;
+}
+
+function resolveBusiness(paramId, payload, store) {
+  const idCandidates = [
+    paramId,
+    payload.phoneId,
+    payload.businessId,
+    payload.lineId,
+  ]
+    .map(normalizePhoneId)
+    .filter(Boolean);
+
+  for (const id of idCandidates) {
+    if (store.byId.has(id)) {
+      const record = store.byId.get(id);
+      if (record.enabled) {
+        return { business: record, matched: true };
+      }
+    }
+  }
+
+  const rawPhone =
+    payload.to || payload.line || payload.recipient || payload.deviceNumber || "";
+  const normPhone = normalizePhone(rawPhone);
+  const digits = normPhone.replace(/\D/g, "");
+
+  if (store.byPhone.has(normPhone)) {
+    const record = store.byPhone.get(normPhone);
+    if (record.enabled) {
+      return { business: record, matched: true };
+    }
+  }
+  if (store.byPhone.has(digits)) {
+    const record = store.byPhone.get(digits);
+    if (record.enabled) {
+      return { business: record, matched: true };
+    }
+  }
+
+  return {
+    business: null,
+    matched: false,
+    requestedId: idCandidates[0] || digits || "unknown",
+  };
 }
 
 function parseInboundPayload(rawBody) {
@@ -92,6 +240,13 @@ function parseInboundPayload(rawBody) {
           params.get("phone") ||
           params.get("msisdn") ||
           "",
+        to:
+          params.get("to") ||
+          params.get("line") ||
+          params.get("recipient") ||
+          "",
+        phoneId: params.get("phoneId") || params.get("businessId") || "",
+        deviceId: params.get("deviceId") || "",
         body:
           params.get("body") ||
           params.get("message") ||
@@ -129,19 +284,34 @@ function extractMessageText(payload = {}) {
   return String(rawText).trim();
 }
 
-async function getBusinessRules() {
-  try {
-    const stat = await fs.stat(RULES_PATH);
-    if (stat.mtimeMs !== cachedRulesMtime) {
-      const content = (await fs.readFile(RULES_PATH, "utf8")).trim();
-      if (content) cachedRules = content;
-      cachedRulesMtime = stat.mtimeMs;
-      console.log(`[${ts()}] [RULES] Loaded ${RULES_PATH} (${cachedRules.length} chars)`);
-    }
-  } catch {
-    console.warn(`[${ts()}] [RULES] Could not read ${RULES_PATH}, using fallback/cache`);
+async function readCachedFile(filePath) {
+  const stat = await fs.stat(filePath);
+  const cached = rulesCache.get(filePath);
+  if (!cached || stat.mtimeMs !== cached.mtimeMs) {
+    const content = (await fs.readFile(filePath, "utf8")).trim();
+    rulesCache.set(filePath, { content, mtimeMs: stat.mtimeMs });
+    console.log(`[${ts()}] [RULES] Loaded ${filePath} (${content.length} chars)`);
   }
-  return cachedRules;
+  return rulesCache.get(filePath)?.content || "";
+}
+
+async function getBusinessRules(business) {
+  try {
+    const fileRules = await readCachedFile(business.rulesFile);
+    if (fileRules) return fileRules;
+  } catch {}
+
+  if (business.inlineRules) return business.inlineRules;
+
+  if (business.allowLegacyFallback) {
+    try {
+      const legacyRules = await readCachedFile(LEGACY_RULES_PATH);
+      if (legacyRules) return legacyRules;
+    } catch {}
+    return DEFAULT_RULES;
+  }
+
+  return null;
 }
 
 function pruneRecentReplies(now) {
@@ -159,21 +329,46 @@ async function handleInbound(defaultChannel, req, res) {
     : String(req.body || "");
 
   const { data: payload, method: parseMethod } = parseInboundPayload(req.body);
+  const store = await getBusinessStore();
+  const resolved = resolveBusiness(req.params?.phoneId, payload, store);
+
+  if (!resolved.matched || !resolved.business) {
+    console.warn(
+      `[${ts()}] [${reqId}] 404 UNKNOWN OR DISABLED BUSINESS requested="${resolved.requestedId}"`
+    );
+    return res.status(404).type("text/plain").send("Unknown business/phone ID");
+  }
+
+  const business = resolved.business;
+  const rules = await getBusinessRules(business);
+  if (!rules) {
+    console.error(
+      `[${ts()}] [${reqId}] 422 MISSING RULES phoneId=${business.id} file=${business.rulesFile}`
+    );
+    return res
+      .status(422)
+      .type("text/plain")
+      .send(`No business rules configured for ${business.id}`);
+  }
+
   const channel = String(payload.channel || defaultChannel || "sms")
     .trim()
     .toLowerCase();
   const sender = extractSender(payload);
   const incomingText = extractMessageText(payload);
   const digitsOnly = sender.replace(/\D/g, "");
-  const stateKey = `${channel}:${sender || "unknown"}`;
+  const deviceId = String(payload.deviceId || "").trim() || "unknown";
+  const stateKey = `${business.id}:${channel}:${sender || "unknown"}`;
 
   console.log(
-    `[${ts()}] [${reqId}] IN (${channel}) | parse=${parseMethod} sender="${sender || "none"}" text="${incomingText.slice(0, 80)}" rawLen=${rawText.length}`
+    `[${ts()}] [${reqId}] IN (${channel}) | phoneId=${business.id} company="${business.name}" device=${deviceId} parse=${parseMethod} sender="${sender || "none"}" text="${incomingText.slice(0, 80)}" rawLen=${rawText.length}`
   );
 
   const now = Date.now();
   const lastSent = recentReplies.get(stateKey) || 0;
   const elapsedSinceLast = lastSent ? now - lastSent : null;
+  const isSelf =
+    business.selfNumbers.has(sender) || business.selfNumbers.has(digitsOnly);
 
   const skipReason = !digitsOnly
     ? "no_sender"
@@ -181,7 +376,7 @@ async function handleInbound(defaultChannel, req, res) {
     ? "short_code"
     : !incomingText
     ? "empty_body"
-    : MY_NUMBERS.has(sender) || MY_NUMBERS.has(digitsOnly)
+    : isSelf
     ? "self_number"
     : inFlight.has(stateKey)
     ? "in_flight"
@@ -191,18 +386,23 @@ async function handleInbound(defaultChannel, req, res) {
 
   if (skipReason) {
     console.warn(
-      `[${ts()}] [${reqId}] SKIP 204 (${channel}) | reason=${skipReason} | raw="${rawText.replace(/\s+/g, " ").slice(0, 200)}"`
+      `[${ts()}] [${reqId}] SKIP 204 (${channel}) | phoneId=${business.id} reason=${skipReason} | raw="${rawText.replace(/\s+/g, " ").slice(0, 200)}"`
     );
     return res.status(204).send();
   }
 
   inFlight.add(stateKey);
   try {
-    const rules = await getBusinessRules();
     const response = await anthropic.messages.create({
-      model: "claude-haiku-5-5",
-      max_tokens: 350,
-      system: `${rules}\nChannel: ${channel.toUpperCase()}.`,
+      model: business.model,
+      max_tokens: business.maxTokens,
+      system: [
+        `You are the automated assistant for ${business.name} (line: ${business.phone}, phoneId: ${business.id}).`,
+        `Follow ONLY the business rules below for ${business.name}.`,
+        `Channel: ${channel.toUpperCase()}.`,
+        "",
+        rules,
+      ].join("\n"),
       messages: [{ role: "user", content: incomingText }],
     });
 
@@ -216,7 +416,7 @@ async function handleInbound(defaultChannel, req, res) {
 
     if (!reply) {
       console.warn(
-        `[${ts()}] [${reqId}] SKIP 204 (${channel}) | reason=empty_claude_reply | stop=${response.stop_reason}`
+        `[${ts()}] [${reqId}] SKIP 204 (${channel}) | phoneId=${business.id} reason=empty_claude_reply | stop=${response.stop_reason}`
       );
       return res.status(204).send();
     }
@@ -226,13 +426,20 @@ async function handleInbound(defaultChannel, req, res) {
     pruneRecentReplies(finishedAt);
 
     console.log(
-      `[${ts()}] [${reqId}] OK 200 (${channel}) | ${finishedAt - startedAt}ms | From ${sender}: "${incomingText}" -> Reply: "${reply}"`
+      `[${ts()}] [${reqId}] OK 200 (${channel}) | phoneId=${business.id} device=${deviceId} ${finishedAt - startedAt}ms | From ${sender}: "${incomingText}" -> Reply: "${reply}"`
     );
+
+    res.set("X-Reply-Id", reqId);
+    res.set("X-Business-Id", business.id);
+    res.set("X-Reply-Line", business.phone);
+    if (business.simSlot != null) {
+      res.set("X-Reply-Sim-Slot", String(business.simSlot));
+    }
 
     return res.status(200).type("text/plain").send(reply);
   } catch (err) {
     console.error(
-      `[${ts()}] [${reqId}] ERR 500 (${channel}) | ${Date.now() - startedAt}ms | sender=${sender}`,
+      `[${ts()}] [${reqId}] ERR 500 (${channel}) | phoneId=${business.id} ${Date.now() - startedAt}ms | sender=${sender}`,
       err?.message || err
     );
     return res.status(500).send("");
@@ -249,16 +456,52 @@ app.get("/health", (_req, res) => {
   res.status(200).send("OK");
 });
 
-app.post("/sms", (req, res) => {
-  return handleInbound("sms", req, res);
+app.get("/businesses", async (_req, res) => {
+  const store = await getBusinessStore();
+  res.json(
+    store.list
+      .filter((b) => b.enabled) // Only return active, reachable businesses
+      .map((b) => ({
+        phoneId: b.id,
+        name: b.name,
+        phone: b.phone,
+        simSlot: b.simSlot,
+        rulesFile: b.rulesFile,
+        smsEndpoint: `/sms/${b.id}`,
+        rcsEndpoint: `/rcs/${b.id}`,
+      }))
+  );
 });
 
-app.post("/rcs", (req, res) => {
-  return handleInbound("rcs", req, res);
-});
+app.post("/sms", (req, res) => handleInbound("sms", req, res));
+app.post("/sms/:phoneId", (req, res) => handleInbound("sms", req, res));
+app.post("/rcs", (req, res) => handleInbound("rcs", req, res));
+app.post("/rcs/:phoneId", (req, res) => handleInbound("rcs", req, res));
 
-const server = app.listen(PORT, HOST, () => {
+const server = app.listen(PORT, HOST, async () => {
   console.log(`[${ts()}] Listening on http://${HOST}:${PORT}`);
+  const store = await getBusinessStore();
+  for (const b of store.list) {
+    if (b.enabled) {
+      console.log(
+        `[${ts()}] [ENDPOINT] ${b.name} -> http://127.0.0.1:${PORT}/rcs/${b.id} | /sms/${b.id} (rules: ${b.rulesFile})`
+      );
+    } else {
+      console.log(
+        `[${ts()}] [DISABLED] ${b.name} (phoneId: ${b.id}) - Endpoints inactive`
+      );
+    }
+  }
+});
+
+server.on("error", (err) => {
+  if (err?.code === "EADDRINUSE") {
+    console.error(
+      `[${ts()}] Port ${PORT} is already in use. Stop the existing Node process first.`
+    );
+    process.exit(1);
+  }
+  console.error(`[${ts()}] Server error:`, err);
 });
 
 process.on("unhandledRejection", (err) => {
