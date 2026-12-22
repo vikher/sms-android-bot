@@ -4,6 +4,9 @@ import Anthropic from "@anthropic-ai/sdk";
 
 const app = express();
 
+// Trust ngrok / DigitalOcean reverse proxies so X-Forwarded-* headers are honored
+app.set("trust proxy", 1);
+
 // Capture raw bytes first so malformed MacroDroid JSON doesn't crash express.json()
 app.use(
   express.raw({
@@ -24,8 +27,8 @@ const anthropic = new Anthropic({
 });
 
 const MY_NUMBERS = new Set(["+14052233595", "4052233595"]);
-const recentReplies = new Map(); // sender -> last timestamp (ms)
-const inFlight = new Set(); // sender currently waiting on Claude
+const recentReplies = new Map(); // "channel:sender" -> last timestamp (ms)
+const inFlight = new Set(); // "channel:sender" currently waiting on Claude
 
 let cachedRules =
   "Reply concisely in plain text under 300 characters. No markdown or links.";
@@ -43,7 +46,7 @@ function normalizePhone(raw = "") {
   return cleaned.startsWith("+") ? cleaned : digits;
 }
 
-function parseSmsPayload(rawBody) {
+function parseInboundPayload(rawBody) {
   const text = Buffer.isBuffer(rawBody)
     ? rawBody.toString("utf8").trim()
     : String(rawBody || "").trim();
@@ -55,15 +58,19 @@ function parseSmsPayload(rawBody) {
     return { data: JSON.parse(text), method: "json" };
   } catch {}
 
-  // 2. Fix unquoted "body:" key from MacroDroid (e.g. {"from":"+1...",body:"hi"})
+  // 2. Fix unquoted keys from MacroDroid (e.g. {"from":"+1...",body:"hi"})
   const normalizedKeys = text.replace(/([{,]\s*)([A-Za-z0-9_]+)\s*:/g, '$1"$2":');
   try {
     return { data: JSON.parse(normalizedKeys), method: "normalized_json" };
   } catch {}
 
-  // 3. Last-resort regex extraction for SMS bodies with raw quotes/newlines
-  const fromMatch = text.match(/["']?from["']?\s*:\s*["']?([^"',}]+)["']?/i);
-  const bodyMatch = text.match(/["']?body["']?\s*:\s*"([\s\S]*)"\s*\}\s*$/i);
+  // 3. Last-resort regex extraction for bodies with raw quotes/newlines
+  const fromMatch = text.match(
+    /["']?(?:from|sender|phone|msisdn)["']?\s*:\s*["']?([^"',}]+)["']?/i
+  );
+  const bodyMatch = text.match(
+    /["']?(?:body|message|text|content)["']?\s*:\s*"([\s\S]*)"\s*[,}]/i
+  );
   if (fromMatch || bodyMatch) {
     return {
       data: {
@@ -79,14 +86,47 @@ function parseSmsPayload(rawBody) {
     const params = new URLSearchParams(text);
     return {
       data: {
-        from: params.get("from") || params.get("sender") || "",
-        body: params.get("body") || params.get("message") || "",
+        from:
+          params.get("from") ||
+          params.get("sender") ||
+          params.get("phone") ||
+          params.get("msisdn") ||
+          "",
+        body:
+          params.get("body") ||
+          params.get("message") ||
+          params.get("text") ||
+          "",
       },
       method: "urlencoded",
     };
   }
 
   return { data: { body: text }, method: "raw_text" };
+}
+
+function extractSender(payload = {}) {
+  const rawSender =
+    payload.from ||
+    payload.sender ||
+    payload.phone ||
+    payload.msisdn ||
+    payload.address ||
+    payload.contactNumber ||
+    payload.threadId ||
+    "";
+  return normalizePhone(rawSender);
+}
+
+function extractMessageText(payload = {}) {
+  const rawText =
+    payload.body ??
+    payload.message ??
+    payload.text ??
+    payload.content ??
+    payload.notificationText ??
+    "";
+  return String(rawText).trim();
 }
 
 async function getBusinessRules() {
@@ -111,28 +151,28 @@ function pruneRecentReplies(now) {
   }
 }
 
-app.get("/health", (_req, res) => {
-  res.status(200).send("OK");
-});
-
-app.post("/sms", async (req, res) => {
+async function handleInbound(defaultChannel, req, res) {
   const reqId = Math.random().toString(36).slice(2, 8);
   const startedAt = Date.now();
   const rawText = Buffer.isBuffer(req.body)
     ? req.body.toString("utf8")
     : String(req.body || "");
 
-  const { data: payload, method: parseMethod } = parseSmsPayload(req.body);
-  const sender = normalizePhone(payload.from || payload.sender || "");
-  const incomingText = String(payload.body || payload.message || "").trim();
+  const { data: payload, method: parseMethod } = parseInboundPayload(req.body);
+  const channel = String(payload.channel || defaultChannel || "sms")
+    .trim()
+    .toLowerCase();
+  const sender = extractSender(payload);
+  const incomingText = extractMessageText(payload);
   const digitsOnly = sender.replace(/\D/g, "");
+  const stateKey = `${channel}:${sender || "unknown"}`;
 
   console.log(
-    `[${ts()}] [${reqId}] IN | parse=${parseMethod} sender="${sender || "none"}" text="${incomingText.slice(0, 80)}" rawLen=${rawText.length}`
+    `[${ts()}] [${reqId}] IN (${channel}) | parse=${parseMethod} sender="${sender || "none"}" text="${incomingText.slice(0, 80)}" rawLen=${rawText.length}`
   );
 
   const now = Date.now();
-  const lastSent = recentReplies.get(sender) || 0;
+  const lastSent = recentReplies.get(stateKey) || 0;
   const elapsedSinceLast = lastSent ? now - lastSent : null;
 
   const skipReason = !digitsOnly
@@ -143,7 +183,7 @@ app.post("/sms", async (req, res) => {
     ? "empty_body"
     : MY_NUMBERS.has(sender) || MY_NUMBERS.has(digitsOnly)
     ? "self_number"
-    : inFlight.has(sender)
+    : inFlight.has(stateKey)
     ? "in_flight"
     : lastSent && elapsedSinceLast < COOLDOWN_MS
     ? `cooldown_${elapsedSinceLast}ms`
@@ -151,18 +191,18 @@ app.post("/sms", async (req, res) => {
 
   if (skipReason) {
     console.warn(
-      `[${ts()}] [${reqId}] SKIP 204 | reason=${skipReason} | raw="${rawText.replace(/\s+/g, " ").slice(0, 200)}"`
+      `[${ts()}] [${reqId}] SKIP 204 (${channel}) | reason=${skipReason} | raw="${rawText.replace(/\s+/g, " ").slice(0, 200)}"`
     );
     return res.status(204).send();
   }
 
-  inFlight.add(sender);
+  inFlight.add(stateKey);
   try {
     const rules = await getBusinessRules();
     const response = await anthropic.messages.create({
       model: "claude-haiku-5-5",
       max_tokens: 350,
-      system: rules,
+      system: `${rules}\nChannel: ${channel.toUpperCase()}.`,
       messages: [{ role: "user", content: incomingText }],
     });
 
@@ -176,29 +216,45 @@ app.post("/sms", async (req, res) => {
 
     if (!reply) {
       console.warn(
-        `[${ts()}] [${reqId}] SKIP 204 | reason=empty_claude_reply | stop=${response.stop_reason}`
+        `[${ts()}] [${reqId}] SKIP 204 (${channel}) | reason=empty_claude_reply | stop=${response.stop_reason}`
       );
       return res.status(204).send();
     }
 
     const finishedAt = Date.now();
-    recentReplies.set(sender, finishedAt);
+    recentReplies.set(stateKey, finishedAt);
     pruneRecentReplies(finishedAt);
 
     console.log(
-      `[${ts()}] [${reqId}] OK 200 | ${finishedAt - startedAt}ms | From ${sender}: "${incomingText}" -> Reply: "${reply}"`
+      `[${ts()}] [${reqId}] OK 200 (${channel}) | ${finishedAt - startedAt}ms | From ${sender}: "${incomingText}" -> Reply: "${reply}"`
     );
 
     return res.status(200).type("text/plain").send(reply);
   } catch (err) {
     console.error(
-      `[${ts()}] [${reqId}] ERR 500 | ${Date.now() - startedAt}ms | sender=${sender}`,
+      `[${ts()}] [${reqId}] ERR 500 (${channel}) | ${Date.now() - startedAt}ms | sender=${sender}`,
       err?.message || err
     );
     return res.status(500).send("");
   } finally {
-    inFlight.delete(sender);
+    inFlight.delete(stateKey);
   }
+}
+
+app.get("/", (_req, res) => {
+  res.status(200).send("SMS/RCS bridge is running");
+});
+
+app.get("/health", (_req, res) => {
+  res.status(200).send("OK");
+});
+
+app.post("/sms", (req, res) => {
+  return handleInbound("sms", req, res);
+});
+
+app.post("/rcs", (req, res) => {
+  return handleInbound("rcs", req, res);
 });
 
 const server = app.listen(PORT, HOST, () => {
