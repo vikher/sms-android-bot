@@ -1,0 +1,9 @@
+﻿# Dependencies
+node_modules/
+
+# Secrets
+.env
+.env.*
+
+# Test and log files
+*.log
