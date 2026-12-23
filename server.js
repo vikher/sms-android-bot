@@ -31,8 +31,17 @@ const LEGACY_RULES_PATH = path.resolve(
   __dirname,
   process.env.LEGACY_RULES_PATH || "./business-rules.md"
 );
-const COOLDOWN_MS = 3_000;
+const COOLDOWN_MS = 15_000;
 const MAX_CACHE_ENTRIES = 5_000;
+
+// In-memory conversation TTL settings (defaults: 2 hours TTL, last 12 messages / 6 turns)
+const CONVERSATION_TTL_MS = Number(
+  process.env.CONVERSATION_TTL_MS || 2 * 60 * 60 * 1000
+);
+const MAX_HISTORY_MESSAGES = Number(process.env.MAX_HISTORY_MESSAGES || 12);
+const MAX_CONVERSATION_THREADS = Number(
+  process.env.MAX_CONVERSATION_THREADS || MAX_CACHE_ENTRIES
+);
 
 const anthropic = new Anthropic({
   timeout: 20_000, // 20s per attempt (SDK default is 10m)
@@ -46,6 +55,7 @@ let cachedBusinessesMtime = -1;
 let businessStore = { byId: new Map(), byPhone: new Map(), list: [] };
 const rulesCache = new Map(); // resolvedPath -> { content, mtimeMs }
 const recentReplies = new Map(); // "businessId:channel:sender" -> last timestamp (ms)
+const conversationHistory = new Map(); // stateKey -> { expiresAt: number, messages: Array<{ role: "user" | "assistant", content: string }> }
 const inFlight = new Set(); // "businessId:channel:sender" currently waiting on Claude
 
 function ts() {
@@ -137,7 +147,7 @@ async function getBusinessStore() {
       businessStore = buildBusinessStore(parsed);
       cachedBusinessesMtime = stat.mtimeMs;
       console.log(
-        `[${ts()}] [BUSINESSES] Loaded ${BUSINESSES_PATH} (${businessStore.list.length} businesses, ${businessStore.list.filter(b => b.enabled).length} enabled)`
+        `[${ts()}] [BUSINESSES] Loaded ${BUSINESSES_PATH} (${businessStore.list.length} businesses, ${businessStore.list.filter((b) => b.enabled).length} enabled)`
       );
     }
   } catch (err) {
@@ -321,6 +331,68 @@ function pruneRecentReplies(now) {
   }
 }
 
+function pruneConversationHistory(now = Date.now()) {
+  for (const [key, entry] of conversationHistory) {
+    if (!entry || entry.expiresAt <= now) {
+      conversationHistory.delete(key);
+    }
+  }
+
+  // Evict oldest-expiring entries if we still exceed the thread cap
+  if (conversationHistory.size > MAX_CONVERSATION_THREADS) {
+    const overflow = conversationHistory.size - MAX_CONVERSATION_THREADS;
+    const oldestKeys = [...conversationHistory.entries()]
+      .sort((a, b) => a[1].expiresAt - b[1].expiresAt)
+      .slice(0, overflow)
+      .map(([key]) => key);
+    for (const key of oldestKeys) {
+      conversationHistory.delete(key);
+    }
+  }
+}
+
+function getConversationMessages(key, now = Date.now()) {
+  const entry = conversationHistory.get(key);
+  if (!entry) return [];
+  if (entry.expiresAt <= now) {
+    conversationHistory.delete(key);
+    return [];
+  }
+  return entry.messages.map((m) => ({ ...m }));
+}
+
+function appendConversationTurn(key, userText, assistantText, now = Date.now()) {
+  const existing = getConversationMessages(key, now);
+  const next = [
+    ...existing,
+    { role: "user", content: userText },
+    { role: "assistant", content: assistantText },
+  ];
+
+  // Keep the most recent MAX_HISTORY_MESSAGES entries, ensuring the slice starts on "user"
+  let trimmed = next.slice(-Math.max(2, MAX_HISTORY_MESSAGES));
+  while (trimmed.length > 0 && trimmed[0].role !== "user") {
+    trimmed.shift();
+  }
+
+  // Collapse accidental consecutive same-role entries just in case
+  const normalized = [];
+  for (const turn of trimmed) {
+    const prev = normalized[normalized.length - 1];
+    if (prev && prev.role === turn.role) {
+      prev.content = `${prev.content}\n${turn.content}`;
+    } else {
+      normalized.push({ role: turn.role, content: turn.content });
+    }
+  }
+
+  conversationHistory.set(key, {
+    expiresAt: now + CONVERSATION_TTL_MS,
+    messages: normalized,
+  });
+  pruneConversationHistory(now);
+}
+
 async function handleInbound(defaultChannel, req, res) {
   const reqId = Math.random().toString(36).slice(2, 8);
   const startedAt = Date.now();
@@ -393,6 +465,12 @@ async function handleInbound(defaultChannel, req, res) {
 
   inFlight.add(stateKey);
   try {
+    const priorMessages = getConversationMessages(stateKey, now);
+    const messagesForClaude = [
+      ...priorMessages,
+      { role: "user", content: incomingText },
+    ];
+
     const response = await anthropic.messages.create({
       model: business.model,
       max_tokens: business.maxTokens,
@@ -403,7 +481,7 @@ async function handleInbound(defaultChannel, req, res) {
         "",
         rules,
       ].join("\n"),
-      messages: [{ role: "user", content: incomingText }],
+      messages: messagesForClaude,
     });
 
     const reply =
@@ -422,11 +500,12 @@ async function handleInbound(defaultChannel, req, res) {
     }
 
     const finishedAt = Date.now();
+    appendConversationTurn(stateKey, incomingText, reply, finishedAt);
     recentReplies.set(stateKey, finishedAt);
     pruneRecentReplies(finishedAt);
 
     console.log(
-      `[${ts()}] [${reqId}] OK 200 (${channel}) | phoneId=${business.id} device=${deviceId} ${finishedAt - startedAt}ms | From ${sender}: "${incomingText}" -> Reply: "${reply}"`
+      `[${ts()}] [${reqId}] OK 200 (${channel}) | phoneId=${business.id} device=${deviceId} hist=${priorMessages.length / 2 + 1}turns ${finishedAt - startedAt}ms | From ${sender}: "${incomingText}" -> Reply: "${reply}"`
     );
 
     res.set("X-Reply-Id", reqId);
@@ -478,8 +557,15 @@ app.post("/sms/:phoneId", (req, res) => handleInbound("sms", req, res));
 app.post("/rcs", (req, res) => handleInbound("rcs", req, res));
 app.post("/rcs/:phoneId", (req, res) => handleInbound("rcs", req, res));
 
+const pruneTimer = setInterval(() => {
+  pruneConversationHistory(Date.now());
+}, Math.min(CONVERSATION_TTL_MS, 5 * 60 * 1000));
+pruneTimer.unref();
+
 const server = app.listen(PORT, HOST, async () => {
-  console.log(`[${ts()}] Listening on http://${HOST}:${PORT}`);
+  console.log(
+    `[${ts()}] Listening on http://${HOST}:${PORT} (memory TTL=${CONVERSATION_TTL_MS}ms, maxMsgs=${MAX_HISTORY_MESSAGES})`
+  );
   const store = await getBusinessStore();
   for (const b of store.list) {
     if (b.enabled) {
