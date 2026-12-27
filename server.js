@@ -324,6 +324,56 @@ async function getBusinessRules(business) {
   return null;
 }
 
+async function handleVapiEndOfCall(req, res) {
+  const reqId = Math.random().toString(36).slice(2, 8);
+  const rawText = Buffer.isBuffer(req.body)
+    ? req.body.toString("utf8").trim()
+    : String(req.body || "").trim();
+
+  let payload;
+  try {
+    payload = JSON.parse(rawText);
+  } catch {
+    console.warn(`[${ts()}] [${reqId}] VAPI 400 invalid JSON`);
+    return res.status(400).json({ error: "Invalid JSON" });
+  }
+
+  const msg = payload.message || payload;
+  const eventType = msg.type || "unknown";
+
+  // Ignore everything except closed-call reports
+  if (eventType !== "end-of-call-report") {
+    return res.status(200).json({ ok: true, ignored: eventType });
+  }
+
+  const call = msg.call || {};
+  const conversation = {
+    callId: call.id || msg.callId || null,
+    endedAt: msg.endedAt || call.endedAt || ts(),
+    endedReason: msg.endedReason || "",
+    customerPhone: normalizePhone(
+      msg.customer?.number || call.customer?.number || ""
+    ),
+    transcript: msg.transcript || msg.artifact?.transcript || "",
+    messages: msg.messages || msg.artifact?.messages || [],
+  };
+
+  console.log(
+    `[${ts()}] [${reqId}] VAPI END-OF-CALL | callId=${conversation.callId} from=${conversation.customerPhone} reason=${conversation.endedReason}`
+  );
+  console.log(conversation.transcript);
+
+  // Optional: append to a local file so you keep every closed conversation
+  const logPath = path.resolve(__dirname, "./vapi-conversations.jsonl");
+  try {
+    await fs.appendFile(logPath, `${JSON.stringify(conversation)}\n`, "utf8");
+  } catch (err) {
+    console.error(`[${ts()}] [${reqId}] Failed to save Vapi conversation:`, err);
+  }
+
+  return res.status(200).json({ ok: true, callId: conversation.callId });
+}
+
 function pruneRecentReplies(now) {
   if (recentReplies.size < MAX_CACHE_ENTRIES) return;
   for (const [key, timestamp] of recentReplies) {
@@ -556,6 +606,8 @@ app.post("/sms", (req, res) => handleInbound("sms", req, res));
 app.post("/sms/:phoneId", (req, res) => handleInbound("sms", req, res));
 app.post("/rcs", (req, res) => handleInbound("rcs", req, res));
 app.post("/rcs/:phoneId", (req, res) => handleInbound("rcs", req, res));
+app.post("/vapi/webhook", (req, res) => handleVapiEndOfCall(req, res));
+app.post("/vapi/webhook/:phoneId", (req, res) => handleVapiEndOfCall(req, res));
 
 const pruneTimer = setInterval(() => {
   pruneConversationHistory(Date.now());
